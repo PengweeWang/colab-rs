@@ -1,5 +1,7 @@
 mod auth;
 mod config;
+mod execution;
+mod jupyter;
 mod runtime;
 
 use anyhow::Result;
@@ -37,6 +39,10 @@ enum Command {
     },
     /// Show subscription and compute-unit usage
     Usage,
+    /// Execute code on a runtime
+    Exec(execution::Options),
+    #[command(hide = true)]
+    ExecWorker { server: uuid::Uuid, id: u64 },
     #[command(hide = true)]
     AuthWorker {
         url_file: std::path::PathBuf,
@@ -82,6 +88,8 @@ async fn run(ctx: Context, command: Command) -> Result<()> {
         Command::Auth { command } => auth::run(&ctx, auth::Kind::Colab, command).await,
         Command::Runtime { command } => runtime::run(&ctx, command).await,
         Command::Usage => runtime::usage(&ctx).await,
+        Command::Exec(options) => execution::run(&ctx, options).await,
+        Command::ExecWorker { server, id } => execution::worker(&ctx, server, id).await,
         Command::AuthWorker { url_file, kind } => auth::worker(&ctx, kind, &url_file).await,
     }
 }

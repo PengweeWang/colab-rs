@@ -587,7 +587,7 @@ async fn callback(listener: TcpListener, redirect: &str, state: &str) -> Result<
     }
 }
 
-fn open_browser(url: &str) {
+pub fn open_browser(url: &str) {
     #[cfg(target_os = "windows")]
     let mut command = {
         let mut command = Process::new("rundll32.exe");

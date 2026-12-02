@@ -138,6 +138,10 @@ pub struct Api<'a> {
 }
 
 impl<'a> Api<'a> {
+    pub fn context(&self) -> &'a Context {
+        self.ctx
+    }
+
     pub fn new(ctx: &'a Context) -> Result<Self> {
         Kind::Colab.refresh_token(ctx)?;
         Ok(Self {
