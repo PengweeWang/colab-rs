@@ -204,6 +204,23 @@ async fn route(
                 json!({})
             }
         }
+        ("GET", "/v1/runtime-proxy-token") => {
+            assert!(
+                request
+                    .uri()
+                    .query()
+                    .unwrap()
+                    .contains("endpoint=mock-runtime")
+            );
+            json!({"url":state.address,"token":"proxy-token","tokenTtl":"3600s"})
+        }
+        ("GET", "/forward-test") => {
+            assert_eq!(
+                request.headers()["x-colab-runtime-proxy-token"],
+                "proxy-token"
+            );
+            return Ok(body(StatusCode::OK, "forwarded"));
+        }
         ("GET", "/api/status") => {
             assert_eq!(
                 request.headers()["x-colab-runtime-proxy-token"],
@@ -247,12 +264,35 @@ async fn route(
         ("GET", "/api/sessions") => json!([]),
         ("POST", "/api/sessions") => json!({"kernel":{"id":"mock-kernel"}}),
         ("POST", "/api/kernels/mock-kernel/restart") => json!({"id":"mock-kernel"}),
+        ("GET", "/colab/tty") => {
+            assert_eq!(
+                request.headers()["x-colab-runtime-proxy-token"],
+                "proxy-token"
+            );
+            let (response, upgrade) = websocket(&mut request);
+            tokio::spawn(async move {
+                let raw = TokioIo::new(upgrade.await.unwrap());
+                let mut socket = WebSocketStream::from_raw_socket(raw, Role::Server, None).await;
+                let bootstrap = ws_recv(&mut socket).await;
+                assert!(
+                    bootstrap["data"]
+                        .as_str()
+                        .unwrap()
+                        .contains("tmux switch-client")
+                );
+                assert!(ws_recv(&mut socket).await["cols"].is_u64());
+                let value = ws_recv(&mut socket).await;
+                assert_eq!(value["data"], "show\n");
+                ws_send(&mut socket, json!({"data":"mock terminal\r\n"})).await;
+                let _ = socket.next().await;
+            });
+            return Ok(response);
+        }
         ("GET", "/api/kernels/mock-kernel/channels") => {
             assert_eq!(
                 request.headers()["x-colab-runtime-proxy-token"],
                 "proxy-token"
             );
-            let key = derive_accept_key(request.headers()[header::SEC_WEBSOCKET_KEY].as_bytes());
             let session = request
                 .uri()
                 .query()
@@ -260,7 +300,7 @@ async fn route(
                 .strip_prefix("session_id=")
                 .unwrap()
                 .to_owned();
-            let upgrade = hyper::upgrade::on(&mut request);
+            let (response, upgrade) = websocket(&mut request);
             tokio::spawn(async move {
                 let raw = TokioIo::new(upgrade.await.unwrap());
                 let mut socket = WebSocketStream::from_raw_socket(raw, Role::Server, None).await;
@@ -333,13 +373,7 @@ async fn route(
                     }
                 }
             });
-            return Ok(Response::builder()
-                .status(StatusCode::SWITCHING_PROTOCOLS)
-                .header(header::CONNECTION, "Upgrade")
-                .header(header::UPGRADE, "websocket")
-                .header(header::SEC_WEBSOCKET_ACCEPT, key)
-                .body(Full::default())
-                .unwrap());
+            return Ok(response);
         }
         ("GET", path) if path.starts_with("/api/contents/tmp/colab-cli-journal-v1/") => {
             if path.ends_with(".jsonl") {
@@ -361,6 +395,21 @@ async fn route(
         _ => return Ok(body(StatusCode::NOT_FOUND, "no fixture route")),
     };
     Ok(body(StatusCode::OK, value.to_string()))
+}
+
+fn websocket(
+    request: &mut Request<Incoming>,
+) -> (Response<Full<Bytes>>, hyper::upgrade::OnUpgrade) {
+    let key = derive_accept_key(request.headers()[header::SEC_WEBSOCKET_KEY].as_bytes());
+    let upgrade = hyper::upgrade::on(request);
+    let response = Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::UPGRADE, "websocket")
+        .header(header::SEC_WEBSOCKET_ACCEPT, key)
+        .body(Full::default())
+        .unwrap();
+    (response, upgrade)
 }
 
 fn body(status: StatusCode, content: impl Into<Bytes>) -> Response<Full<Bytes>> {
@@ -607,4 +656,79 @@ async fn resumes_a_drive_download_and_checks_its_md5() {
     assert_eq!(result["md5Verified"], true);
     assert_eq!(fs::read(&output).unwrap(), b"hello");
     assert!(!part.exists());
+}
+
+#[tokio::test]
+async fn detaches_a_shell_and_replays_its_output() {
+    let fixture = Fixture::new().await;
+    fixture.store_auth();
+    fixture.store_runtime();
+    let output = success(fixture.run(&["shell", "-e", "mock-runtime", "-b"]).await);
+    let id = output.trim();
+    assert_eq!(id, "1");
+    assert!(success(fixture.run(&["shell", "list"]).await).contains("1\tmock-runtime\trunning"));
+    success(
+        fixture
+            .run(&["shell", "send", id, "--data", r"show\n"])
+            .await,
+    );
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let result = success(fixture.run(&["shell", "attach", id, "--tail", "1"]).await);
+            if result == "mock terminal\n" {
+                break;
+            }
+            sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    success(
+        fixture
+            .run(&["runtime", "destroy", "-e", "mock-runtime"])
+            .await,
+    );
+}
+
+#[tokio::test]
+async fn starts_lists_and_closes_a_detached_forward() {
+    let fixture = Fixture::new().await;
+    fixture.store_auth();
+    fixture.store_runtime();
+    let available = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = available.local_addr().unwrap();
+    drop(available);
+    let spec = format!("{}:8080", address.port());
+    let data = output_json(
+        fixture
+            .run(&["pf", "create", &spec, "-e", "mock-runtime", "--json"])
+            .await,
+    );
+    assert_eq!(data["remotePort"], 8080);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let output = client
+        .get(format!("http://{address}/forward-test"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(output.text().await.unwrap(), "forwarded");
+    let list = output_json(
+        fixture
+            .run(&["pf", "list", "-e", "mock-runtime", "--json"])
+            .await,
+    );
+    assert_eq!(list["sessions"][0]["id"], data["id"]);
+    let result = output_json(
+        fixture
+            .run(&["pf", "close", "--all", "-e", "mock-runtime", "--json"])
+            .await,
+    );
+    assert_eq!(result["closed"], json!([data["id"]]));
+    assert!(
+        client
+            .get(format!("http://{address}/forward-test"))
+            .send()
+            .await
+            .is_err()
+    );
 }
