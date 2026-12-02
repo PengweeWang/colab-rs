@@ -1,0 +1,77 @@
+mod auth;
+mod config;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use config::Context;
+use serde_json::json;
+use std::process::ExitCode;
+
+#[derive(Parser)]
+#[command(
+    name = "colab",
+    version,
+    about = "Interact with Google Colab GPU runtimes from the terminal"
+)]
+struct Cli {
+    #[arg(long, global = true)]
+    json: bool,
+    #[arg(long, global = true)]
+    verbose: bool,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Manage authentication
+    Auth {
+        #[command(subcommand)]
+        command: auth::Command,
+    },
+    #[command(hide = true)]
+    AuthWorker {
+        url_file: std::path::PathBuf,
+        kind: auth::Kind,
+    },
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let raw: Vec<_> = std::env::args_os().collect();
+    let json = raw
+        .iter()
+        .skip(1)
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--json");
+    let result = match Context::new(json) {
+        Ok(mut ctx) => match Cli::try_parse_from(raw) {
+            Ok(cli) => {
+                ctx.json = cli.json;
+                ctx.verbose = cli.verbose;
+                run(ctx, cli.command).await
+            }
+            Err(error) if !json || !error.use_stderr() => error.exit(),
+            Err(error) => Err(error.into()),
+        },
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            if json {
+                println!("{}", json!({"error": format!("{error:#}")}));
+            } else {
+                eprintln!("Error: {error:#}");
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(ctx: Context, command: Command) -> Result<()> {
+    match command {
+        Command::Auth { command } => auth::run(&ctx, auth::Kind::Colab, command).await,
+        Command::AuthWorker { url_file, kind } => auth::worker(&ctx, kind, &url_file).await,
+    }
+}
