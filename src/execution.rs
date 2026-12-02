@@ -12,8 +12,9 @@ use futures::SinkExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     env, fs,
-    io::{self, IsTerminal, Read, Write},
+    io::{self, BufRead, BufReader, IsTerminal, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -124,6 +125,8 @@ struct Recovery {
     completion: Completion,
     pending: Option<Value>,
     rendered: usize,
+    #[serde(default)]
+    generation: Option<Uuid>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -151,6 +154,9 @@ impl Store {
     }
     fn control(&self, id: u64) -> PathBuf {
         self.dir.join(format!("{id}.control"))
+    }
+    fn generation(&self) -> Option<Uuid> {
+        read_json(&self.dir.join("kernel-generation.json"))
     }
     fn lease(&self, id: u64) -> Result<fs::File> {
         lock_file(&self.dir.join(format!("{id}.lease")))
@@ -207,6 +213,7 @@ impl Store {
         file.sync_data()?;
         Ok(())
     }
+    #[cfg(test)]
     fn outputs(&self, id: u64) -> Result<Vec<Value>> {
         let text = match fs::read_to_string(self.log(id)) {
             Ok(text) => text,
@@ -218,6 +225,11 @@ impl Store {
             .map(|line| serde_json::from_str(line).context("Invalid execution log"))
             .collect()
     }
+}
+
+pub fn record_restart(ctx: &Context, server: Uuid) -> Result<()> {
+    let store = Store::new(ctx, server);
+    write_json(&store.dir.join("kernel-generation.json"), &Uuid::new_v4())
 }
 
 pub fn lock_file(path: &Path) -> Result<fs::File> {
@@ -317,7 +329,10 @@ pub async fn run(ctx: &Context, options: Options) -> Result<()> {
                     record.status.name(),
                     (end - record.started_at).num_seconds().max(0),
                     record.started_at,
-                    store.outputs(record.id)?.len(),
+                    record
+                        .recovery
+                        .as_ref()
+                        .map_or(0, |checkpoint| checkpoint.rendered),
                     record
                         .code
                         .lines()
@@ -468,6 +483,7 @@ async fn execute_remote(
             completion: Completion::default(),
             pending: None,
             rendered: 0,
+            generation: store.generation(),
         });
         store.save(record)?;
         let state = record.recovery.as_ref().unwrap();
@@ -500,6 +516,10 @@ async fn execute_remote(
             }
             return Ok(state.completion.failed);
         }
+        ensure!(
+            state.generation == store.generation(),
+            "The kernel was restarted during this execution"
+        );
         if socket.is_none() && !state.journal {
             bail!(
                 "Kernel connection lost. Automatic recovery requires the Python execution journal."
@@ -870,23 +890,41 @@ async fn attach(
     tail: Option<usize>,
 ) -> Result<()> {
     let mut position = 0;
+    let mut offset = 0;
+    let mut log = None;
+    let mut seen_error = false;
     let mut prompt = None;
     let mut input = None;
     let mut interrupted = false;
     let mut last_start = Instant::now() - Duration::from_secs(2);
     loop {
         let record = store.get(id)?;
-        let mut outputs = store.outputs(id)?;
-        if let Some(state) = &record.recovery {
-            outputs.truncate(state.rendered);
+        let count = record.recovery.as_ref().map_or(0, |state| state.rendered);
+        if position < count {
+            let reader = match &mut log {
+                Some(reader) => reader,
+                None => log.insert(BufReader::new(fs::File::open(store.log(id))?)),
+            };
+            let first = tail.map_or(0, |n| count.saturating_sub(n));
+            let mut line = String::new();
+            while position < count {
+                line.clear();
+                offset += reader.read_line(&mut line)? as u64;
+                ensure!(
+                    line.ends_with('\n'),
+                    "Execution log is missing a committed output"
+                );
+                if position >= first {
+                    let event: Value = serde_json::from_str(&line)?;
+                    seen_error |= event["header"]["msg_type"] == "error";
+                    render(&event)?;
+                }
+                position += 1;
+            }
+            // Discard any bytes read ahead from an output whose checkpoint has
+            // yet to be committed. A replacement worker may truncate them.
+            reader.seek(SeekFrom::Start(offset))?;
         }
-        if let Some(tail) = tail {
-            position = outputs.len().saturating_sub(tail);
-        }
-        for event in outputs.iter().skip(position) {
-            render(event)?;
-        }
-        position = outputs.len();
         if let Some(pending) = record
             .recovery
             .as_ref()
@@ -926,10 +964,7 @@ async fn attach(
                 bail!("{error}");
             }
             ensure!(
-                record.status != State::Error
-                    && !outputs
-                        .iter()
-                        .any(|event| event["header"]["msg_type"] == "error"),
+                record.status != State::Error && !seen_error,
                 "Kernel execution failed"
             );
             return Ok(());
@@ -1023,31 +1058,181 @@ pub fn render(event: &Value) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DirectMode {
+    Plain,
+    Private,
+    Recoverable,
+}
+
+struct DirectChannel<'a> {
+    jupyter: &'a Jupyter,
+    kernel: &'a str,
+    session: &'a str,
+    execution: &'a str,
+    socket: Option<Socket>,
+    cursor: Option<u64>,
+    backlog: VecDeque<Value>,
+    reconnect_started: Option<Instant>,
+    last_frame: Instant,
+}
+
+impl DirectChannel<'_> {
+    async fn recover(&mut self) -> Result<()> {
+        let Some(cursor) = self.cursor else {
+            bail!("Jupyter WebSocket disconnected");
+        };
+        let cutoff =
+            *self.reconnect_started.get_or_insert_with(Instant::now) + Duration::from_secs(180);
+        ensure!(
+            Instant::now() < cutoff,
+            "Timed out recovering the kernel connection"
+        );
+        let connection = self.jupyter.open_kernel(self.kernel, self.session).await;
+        self.load_journal(cursor).await?;
+        if let Ok(socket) = connection {
+            self.socket = Some(socket);
+            self.reconnect_started = None;
+            self.last_frame = Instant::now();
+        } else if self.backlog.is_empty() {
+            sleep(Duration::from_secs(2)).await;
+        }
+        Ok(())
+    }
+
+    async fn load_journal(&mut self, cursor: u64) -> Result<()> {
+        let rows = timeout(
+            Duration::from_secs(12),
+            self.jupyter.journal(self.session, self.execution, cursor),
+        )
+        .await;
+        match rows {
+            Ok(Ok(rows)) => self.backlog.extend(rows),
+            Ok(Err(error)) if error.is::<Integrity>() => return Err(error),
+            _ => (),
+        }
+        Ok(())
+    }
+
+    async fn next(&mut self) -> Result<Value> {
+        loop {
+            let replayed = !self.backlog.is_empty();
+            let event = if let Some(row) = self.backlog.pop_front() {
+                row
+            } else if let Some(socket) = self.socket.as_mut() {
+                if let Some(cursor) = self.cursor {
+                    match timeout(Duration::from_secs(20), jupyter::receive(socket)).await {
+                        Ok(Ok(event)) => {
+                            self.last_frame = Instant::now();
+                            event
+                        }
+                        Ok(Err(_)) => {
+                            self.socket = None;
+                            continue;
+                        }
+                        Err(_) => {
+                            if self.last_frame.elapsed() > Duration::from_secs(60)
+                                || socket.send(Message::Ping(Vec::new().into())).await.is_err()
+                            {
+                                self.socket = None;
+                            }
+                            self.load_journal(cursor).await?;
+                            continue;
+                        }
+                    }
+                } else {
+                    jupyter::receive(socket).await?
+                }
+            } else {
+                self.recover().await?;
+                return Ok(Value::Null);
+            };
+            let tag = &event["metadata"]["colab_cli_journal"];
+            if event["parent_header"]["msg_id"] != self.execution && tag["exec"] != self.execution {
+                continue;
+            }
+            if let Some(cursor) = self.cursor {
+                ensure!(
+                    tag["ok"] != false,
+                    Integrity("Remote execution journal failed")
+                );
+                let Some(sequence) = journal_seq(&event) else {
+                    if event["header"]["msg_type"] == "colab_request" {
+                        return Ok(event);
+                    }
+                    continue;
+                };
+                if sequence <= cursor {
+                    continue;
+                }
+                if sequence > cursor + 1 {
+                    ensure!(!replayed, Integrity("Execution journal has a sequence gap"));
+                    self.socket = None;
+                    continue;
+                }
+                self.cursor = Some(sequence);
+            }
+            return Ok(event);
+        }
+    }
+}
+
 pub async fn direct(
     jupyter: &Jupyter,
     kernel: &str,
     code: &str,
     output: Option<&Path>,
-    private: bool,
+    mode: DirectMode,
     mut report: impl FnMut(&Value) -> Result<()>,
 ) -> Result<()> {
     let session = Uuid::new_v4().to_string();
     let id = Uuid::new_v4().to_string();
     let mut socket = jupyter.ready(kernel, &session).await?;
-    jupyter::send(&mut socket, jupyter::execute(&session, &id, code, private)).await?;
+    let recoverable = mode == DirectMode::Recoverable;
+    if recoverable {
+        jupyter.install_journal(&mut socket, &session).await?;
+    }
+    let sent = jupyter::send(
+        &mut socket,
+        jupyter::execute(&session, &id, code, mode == DirectMode::Private),
+    )
+    .await;
+    let socket = if recoverable && sent.is_err() {
+        None
+    } else {
+        sent?;
+        Some(socket)
+    };
+    let mut channel = DirectChannel {
+        jupyter,
+        kernel,
+        session: &session,
+        execution: &id,
+        socket,
+        cursor: recoverable.then_some(0),
+        backlog: VecDeque::new(),
+        reconnect_started: None,
+        last_frame: Instant::now(),
+    };
     let mut completion = Completion::default();
-    let mut input: Option<(Value, oneshot::Receiver<Result<String>>)> = None;
+    let mut input: Option<(Value, Value, oneshot::Receiver<Result<String>>)> = None;
     let mut interrupted = false;
     let mut ordinal = 0;
     while !completion.finished() {
         tokio::select! {
-            incoming = jupyter::receive(&mut socket) => {
+            incoming = channel.next() => {
                 let mut event = incoming?;
-                if event["parent_header"]["msg_id"] != id { continue; }
-                if event["header"]["msg_type"] == "input_request" {
+                if event.is_null() { continue; }
+                if event["header"]["msg_type"] == "colab_request" {
+                    bail!("Google credential requests are unsupported in this session");
+                }
+                if event["header"]["msg_type"] == "input_request" && input.is_none() {
                     let prompt = runtime::display(&event["content"]["prompt"]).to_owned();
                     let password = event["content"]["password"] == true;
-                    input = Some((event["header"].clone(), prompt_input(prompt, password)));
+                    let metadata = if event["metadata"]["colab_cli_input_guard"] == true {
+                        json!({"colab_cli_input_request": event["header"]["msg_id"]})
+                    } else { json!({}) };
+                    input = Some((event["header"].clone(), metadata, prompt_input(prompt, password)));
                     continue;
                 }
                 if matches!(runtime::display(&event["header"]["msg_type"]), "stream" | "execute_result" | "display_data" | "error") {
@@ -1064,13 +1249,20 @@ pub async fn direct(
                 interrupted = true;
                 jupyter.interrupt(kernel).await?;
             }
-            answer = async { (&mut input.as_mut().unwrap().1).await }, if input.is_some() => {
-                let (header, _) = input.take().unwrap();
-                let mut msg = jupyter::message(&session, &Uuid::new_v4().to_string(), "stdin", "input_reply", json!({"value": answer??}), json!({}));
+            answer = async { (&mut input.as_mut().unwrap().2).await }, if input.is_some() && channel.socket.is_some() => {
+                let (header, metadata, _) = input.take().unwrap();
+                let mut msg = jupyter::message(&session, &Uuid::new_v4().to_string(), "stdin", "input_reply", json!({"value": answer??}), metadata);
                 msg["parent_header"] = header;
-                jupyter::send(&mut socket, msg).await?;
+                jupyter::send(channel.socket.as_mut().unwrap(), msg).await?;
             }
         }
+    }
+    if recoverable {
+        let _ = timeout(
+            Duration::from_secs(3),
+            jupyter.remove_journal(&session, &id),
+        )
+        .await;
     }
     ensure!(!completion.failed, "Kernel execution failed");
     Ok(())
@@ -1095,6 +1287,7 @@ mod tests {
             completion: Completion::default(),
             pending: None,
             rendered: 0,
+            generation: None,
         });
         let event = json!({"seq": 1, "parent_header": {"msg_id":"m"}, "header":{"msg_type":"stream"}, "content":{"name":"stdout", "text":"first"}});
         apply(&store, &mut record, event.clone()).unwrap();

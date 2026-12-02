@@ -1,7 +1,8 @@
 use crate::{
     auth::{self, Kind},
     config::{Context, detach, read_json, write_json},
-    execution::lock_file,
+    execution::{self, lock_file},
+    jupyter::{Jupyter, segment},
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -775,31 +776,16 @@ pub async fn run(ctx: &Context, command: Command) -> Result<()> {
         }
         Command::Restart(target) => {
             let server = api.ready_server(api.target(&target).await?).await?;
-            let kernels = response(proxy_request(
-                &api.http,
-                &server,
-                Method::GET,
-                "api/kernels",
-            )?)
-            .await?;
-            let kernels = kernels.as_array().context("Invalid Jupyter kernel list")?;
-            let name = if server.kernel_name == "r" {
-                "ir"
-            } else {
-                &server.kernel_name
-            };
-            let kernel = kernels
-                .iter()
-                .find(|kernel| kernel["name"] == name)
-                .or_else(|| kernels.first())
-                .context("No kernel session to restart")?;
-            response(proxy_request(
-                &api.http,
-                &server,
-                Method::POST,
-                &format!("api/kernels/{}/restart", string(kernel, "id")?),
-            )?)
-            .await?;
+            let jupyter = Jupyter::colab(&server)?;
+            let kernel = jupyter.kernel(&server.kernel_name).await?;
+            let request = jupyter
+                .request(
+                    Method::POST,
+                    &format!("api/kernels/{}/restart", segment(&kernel)),
+                )?
+                .timeout(Duration::from_secs(120));
+            response(request).await?;
+            execution::record_restart(ctx, server.id)?;
             ctx.output(
                 json!({"command":"runtime.restart", "endpoint": server.endpoint}),
                 || println!("Kernel restarted"),

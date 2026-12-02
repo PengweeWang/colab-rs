@@ -254,7 +254,7 @@ async fn dispatch(
                 &kernel,
                 &code,
                 output.as_deref(),
-                false,
+                execution::DirectMode::Recoverable,
                 execution::render,
             )
             .await?;
@@ -380,15 +380,22 @@ async fn prepare_layout(jupyter: &Jupyter, kernel: Option<&str>) -> Result<()> {
         owned = jupyter.kernel("python3").await?;
         &owned
     };
-    execution::direct(jupyter, kernel, LAYOUT, None, false, |event| {
-        if event["header"]["msg_type"] == "error" {
-            bail!(
-                "Failed to prepare Kaggle file layout: {}",
-                runtime::display(&event["content"]["evalue"])
-            );
-        }
-        Ok(())
-    })
+    execution::direct(
+        jupyter,
+        kernel,
+        LAYOUT,
+        None,
+        execution::DirectMode::Plain,
+        |event| {
+            if event["header"]["msg_type"] == "error" {
+                bail!(
+                    "Failed to prepare Kaggle file layout: {}",
+                    runtime::display(&event["content"]["evalue"])
+                );
+            }
+            Ok(())
+        },
+    )
     .await
 }
 

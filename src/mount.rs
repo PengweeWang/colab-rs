@@ -67,7 +67,14 @@ pub async fn run(ctx: &Context, options: Options) -> Result<()> {
         .await?;
     timeout(
         Duration::from_secs(150),
-        execution::direct(&jupyter, &kernel, &script, None, true, |_| Ok(())),
+        execution::direct(
+            &jupyter,
+            &kernel,
+            &script,
+            None,
+            execution::DirectMode::Private,
+            |_| Ok(()),
+        ),
     )
     .await
     .context("Drive mount timed out")?

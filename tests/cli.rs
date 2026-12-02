@@ -45,6 +45,7 @@ struct Service {
     submissions: AtomicUsize,
     journal: Mutex<Vec<Value>>,
     session: Mutex<Option<String>>,
+    content: Mutex<Option<String>>,
 }
 
 impl Fixture {
@@ -59,6 +60,7 @@ impl Fixture {
             submissions: AtomicUsize::new(0),
             journal: Mutex::new(Vec::new()),
             session: Mutex::new(None),
+            content: Mutex::new(None),
         });
         let running = service.clone();
         let task = tokio::spawn(async move {
@@ -91,6 +93,9 @@ impl Fixture {
             .env("COLAB_CONFIG_DIR", &self.root)
             .env("COLAB_CLIENT_ID", "mock-client")
             .env("COLAB_CLIENT_SECRET", "mock-secret")
+            .env("COLAB_DRIVE_CLIENT_ID", "mock-client")
+            .env("COLAB_DRIVE_CLIENT_SECRET", "mock-secret")
+            .env("COLAB_DRIVE_API_DOMAIN", &self.address)
             .env("COLAB_OAUTH_TOKEN_URL", format!("{}/token", self.address))
             .env(
                 "COLAB_OAUTH_USERINFO_URL",
@@ -206,6 +211,33 @@ async fn route(
             );
             json!({"started":"2026-01-02T00:00:00Z"})
         }
+        ("PUT", "/api/contents/content/data.txt") => {
+            let body = request.into_body().collect().await.unwrap().to_bytes();
+            let model: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(model["format"], "base64");
+            *state.content.lock().unwrap() = Some(model["content"].as_str().unwrap().to_owned());
+            json!({"type":"file"})
+        }
+        ("GET", "/api/contents/content/data.txt") => {
+            let content = state.content.lock().unwrap().clone().unwrap();
+            if request.uri().query() == Some("content=0") {
+                json!({"type":"file","size":5})
+            } else {
+                json!({"type":"file","format":"base64","content":content})
+            }
+        }
+        ("GET", "/drive/v3/files/mock-file") => {
+            if request.uri().query().unwrap().contains("alt=media") {
+                assert_eq!(request.headers()[header::RANGE], "bytes=2-");
+                return Ok(Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::CONTENT_RANGE, "bytes 2-4/5")
+                    .body(Full::new(Bytes::from_static(b"llo")))
+                    .unwrap());
+            }
+            json!({"id":"mock-file","name":"test.txt","mimeType":"text/plain","size":"5",
+                "md5Checksum":"5d41402abc4b2a76b9719d911017c592","modifiedTime":"2026-01-01T00:00:00Z"})
+        }
         ("GET", "/tun/m/unassign/mock-runtime") => json!({"token":"remove"}),
         ("POST", "/tun/m/unassign/mock-runtime") => {
             assert_eq!(request.headers()["x-goog-colab-token"], "remove");
@@ -214,6 +246,7 @@ async fn route(
         }
         ("GET", "/api/sessions") => json!([]),
         ("POST", "/api/sessions") => json!({"kernel":{"id":"mock-kernel"}}),
+        ("POST", "/api/kernels/mock-kernel/restart") => json!({"id":"mock-kernel"}),
         ("GET", "/api/kernels/mock-kernel/channels") => {
             assert_eq!(
                 request.headers()["x-colab-runtime-proxy-token"],
@@ -432,6 +465,12 @@ async fn runtime_create_list_note_and_destroy_over_http() {
     let list = output_json(fixture.run(&["runtime", "list", "--json"]).await);
     assert_eq!(list["runtimes"][0]["note"], "next");
     assert_eq!(list["runtimes"][0]["createdAt"], "2026-01-02T00:00:00.000Z");
+    let restarted = output_json(
+        fixture
+            .run(&["runtime", "restart", "-e", "mock-runtime", "--json"])
+            .await,
+    );
+    assert_eq!(restarted["endpoint"], "mock-runtime");
     timeout(Duration::from_secs(5), async {
         while fixture.service.keep_alives.load(Ordering::SeqCst) == 0 {
             sleep(Duration::from_millis(30)).await;
@@ -480,4 +519,92 @@ async fn background_exec_recovers_journal_without_resubmitting() {
             .await,
     );
     assert!(cleared.contains("Cleared execution 1."));
+}
+
+#[tokio::test]
+async fn transfers_runtime_contents_and_verifies_download() {
+    let fixture = Fixture::new().await;
+    fixture.store_auth();
+    fixture.store_runtime();
+    let input = fixture.root.join("data.txt");
+    fs::write(&input, b"hello").unwrap();
+    let upload = output_json(
+        fixture
+            .run(&[
+                "fs",
+                "upload",
+                input.to_str().unwrap(),
+                "-e",
+                "mock-runtime",
+                "--json",
+            ])
+            .await,
+    );
+    assert_eq!(upload["remotePath"], "content/data.txt");
+    assert_eq!(upload["sizeBytes"], 5);
+    let output = fixture.root.join("copy.txt");
+    let download = output_json(
+        fixture
+            .run(&[
+                "fs",
+                "download",
+                "data.txt",
+                "-o",
+                output.to_str().unwrap(),
+                "-e",
+                "mock-runtime",
+                "--json",
+            ])
+            .await,
+    );
+    assert_eq!(download["sizeBytes"], 5);
+    assert_eq!(fs::read(output).unwrap(), b"hello");
+}
+
+#[tokio::test]
+async fn resumes_a_drive_download_and_checks_its_md5() {
+    use sha2::{Digest, Sha256};
+
+    let fixture = Fixture::new().await;
+    fs::write(
+        fixture.root.join("drive-auth.json"),
+        json!({
+            "clientId":"mock-client","refreshToken":"mock-refresh","email":"test@example.com"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let fingerprint = format!(
+        "{:x}",
+        Sha256::digest(
+            json!([
+                "mock-file",
+                5,
+                "5d41402abc4b2a76b9719d911017c592",
+                "2026-01-01T00:00:00Z"
+            ])
+            .to_string()
+        )
+    );
+    let output = fixture.root.join("test.txt");
+    let part = fixture
+        .root
+        .join(format!("test.txt.{}.part", &fingerprint[..16]));
+    fs::write(&part, b"he").unwrap();
+    let result = output_json(
+        fixture
+            .run(&[
+                "drive",
+                "download",
+                "mock-file",
+                "-o",
+                output.to_str().unwrap(),
+                "--json",
+            ])
+            .await,
+    );
+    assert_eq!(result["resumedFrom"], 2);
+    assert_eq!(result["md5Verified"], true);
+    assert_eq!(fs::read(&output).unwrap(), b"hello");
+    assert!(!part.exists());
 }

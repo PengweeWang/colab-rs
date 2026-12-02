@@ -290,17 +290,24 @@ async fn helper(jupyter: &Jupyter, code: &str) -> Result<()> {
     let kernel = jupyter
         .named_kernel("python3", "colab-cli-transfer")
         .await?;
-    execution::direct(jupyter, &kernel, code, None, false, |event| {
-        if event["header"]["msg_type"] == "error" {
-            bail!(
-                "{}",
-                event["content"]["evalue"]
-                    .as_str()
-                    .unwrap_or("Python file operation failed")
-            );
-        }
-        Ok(())
-    })
+    execution::direct(
+        jupyter,
+        &kernel,
+        code,
+        None,
+        execution::DirectMode::Plain,
+        |event| {
+            if event["header"]["msg_type"] == "error" {
+                bail!(
+                    "{}",
+                    event["content"]["evalue"]
+                        .as_str()
+                        .unwrap_or("Python file operation failed")
+                );
+            }
+            Ok(())
+        },
+    )
     .await
 }
 
