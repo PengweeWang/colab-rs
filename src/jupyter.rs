@@ -65,6 +65,10 @@ impl Jupyter {
     }
 
     pub async fn kernel(&self, preferred: &str) -> Result<String> {
+        self.named_kernel(preferred, "colab-cli").await
+    }
+
+    pub async fn named_kernel(&self, preferred: &str, session_name: &str) -> Result<String> {
         let name = if preferred == "r" { "ir" } else { preferred };
         let sessions = self.send(Method::GET, "api/sessions", None).await?;
         let sessions = sessions
@@ -72,12 +76,12 @@ impl Jupyter {
             .context("Invalid Jupyter session list")?;
         if let Some(session) = sessions
             .iter()
-            .find(|model| model["name"] == "colab-cli" && model["kernel"]["name"] == name)
+            .find(|model| model["name"] == session_name && model["kernel"]["name"] == name)
         {
             return Ok(string(&session["kernel"], "id")?.to_owned());
         }
         let session = self.send(Method::POST, "api/sessions", Some(json!({
-            "name": "colab-cli", "path": "/colab-cli", "type": "console", "kernel": {"id": "", "name": name}
+            "name": session_name, "path": format!("/{session_name}"), "type": "console", "kernel": {"id": "", "name": name}
         }))).await?;
         Ok(string(&session["kernel"], "id")?.to_owned())
     }

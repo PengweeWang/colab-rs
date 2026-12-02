@@ -3,6 +3,7 @@ mod config;
 mod execution;
 mod jupyter;
 mod runtime;
+mod transfer;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -41,6 +42,11 @@ enum Command {
     Usage,
     /// Execute code on a runtime
     Exec(execution::Options),
+    /// Transfer files to and from a runtime
+    Fs {
+        #[command(subcommand)]
+        command: transfer::Command,
+    },
     #[command(hide = true)]
     ExecWorker { server: uuid::Uuid, id: u64 },
     #[command(hide = true)]
@@ -89,6 +95,7 @@ async fn run(ctx: Context, command: Command) -> Result<()> {
         Command::Runtime { command } => runtime::run(&ctx, command).await,
         Command::Usage => runtime::usage(&ctx).await,
         Command::Exec(options) => execution::run(&ctx, options).await,
+        Command::Fs { command } => transfer::run(&ctx, command).await,
         Command::ExecWorker { server, id } => execution::worker(&ctx, server, id).await,
         Command::AuthWorker { url_file, kind } => auth::worker(&ctx, kind, &url_file).await,
     }
