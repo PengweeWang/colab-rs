@@ -1,10 +1,12 @@
 mod auth;
+mod background;
 mod config;
 mod drive;
 mod execution;
 mod jupyter;
 mod mount;
 mod runtime;
+mod shell;
 mod transfer;
 
 use anyhow::Result;
@@ -44,6 +46,15 @@ enum Command {
     Usage,
     /// Execute code on a runtime
     Exec(execution::Options),
+    /// Open an interactive runtime terminal
+    Shell(shell::Options),
+    #[command(hide = true)]
+    ShellWorker {
+        server: uuid::Uuid,
+        id: u64,
+        cols: u16,
+        rows: u16,
+    },
     /// Transfer files to and from a runtime
     Fs {
         #[command(subcommand)]
@@ -104,6 +115,13 @@ async fn run(ctx: Context, command: Command) -> Result<()> {
         Command::Runtime { command } => runtime::run(&ctx, command).await,
         Command::Usage => runtime::usage(&ctx).await,
         Command::Exec(options) => execution::run(&ctx, options).await,
+        Command::Shell(options) => shell::run(&ctx, options).await,
+        Command::ShellWorker {
+            server,
+            id,
+            cols,
+            rows,
+        } => shell::worker(&ctx, server, id, cols, rows).await,
         Command::Fs { command } => transfer::run(&ctx, command).await,
         Command::Drive { command } => drive::run(&ctx, command).await,
         Command::DriveMount(options) => mount::run(&ctx, options).await,
