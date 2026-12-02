@@ -249,19 +249,19 @@ pub async fn run(ctx: &Context, kind: Kind, command: Command) -> Result<()> {
     let namespace = kind.namespace();
     let (action, key) = match command {
         Command::Login if saved.is_none() || !is_colab => {
-            if let Some((_, email, _)) = &saved {
-                if kind.tokens(ctx, &http()?).await.is_ok_and(|tokens| {
+            if let Some((_, email, _)) = &saved
+                && kind.tokens(ctx, &http()?).await.is_ok_and(|tokens| {
                     !is_mount
                         || kind
                             .credentials()
                             .is_ok_and(|creds| missing_scopes(&creds, &tokens).is_empty())
-                }) {
-                    ctx.output(
+                })
+            {
+                ctx.output(
                         json!({"command": format!("{namespace}.login"), "alreadyLoggedIn": true, "email": email}),
                         || println!("Google Drive is authorized"),
                     );
-                    return Ok(());
-                }
+                return Ok(());
             }
             if ctx.json {
                 return background(ctx, kind).await;
@@ -621,6 +621,11 @@ async fn callback(listener: TcpListener, redirect: &str, state: &str) -> Result<
 }
 
 pub fn open_browser(url: &str) {
+    if !Url::parse(url)
+        .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host().is_some())
+    {
+        return;
+    }
     #[cfg(target_os = "windows")]
     let mut command = {
         let mut command = Process::new("rundll32.exe");

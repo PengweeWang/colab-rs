@@ -4,19 +4,23 @@ use crate::{
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use futures::{SinkExt, StreamExt};
-use reqwest::{Client, Method, RequestBuilder, StatusCode};
+use reqwest::{Client, Method, RequestBuilder, StatusCode, Upgraded, Version, header};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::time::Duration;
-use tokio::{net::TcpStream, time::timeout};
+use tokio::time::{sleep, timeout};
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async,
-    tungstenite::{Message, client::IntoClientRequest},
+    WebSocketStream,
+    tungstenite::{
+        Message,
+        handshake::{client::generate_key, derive_accept_key},
+        protocol::Role,
+    },
 };
 use url::Url;
 use uuid::Uuid;
 
-pub type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+pub type Socket = WebSocketStream<Upgraded>;
 
 #[derive(Clone)]
 pub struct Jupyter {
@@ -87,29 +91,73 @@ impl Jupyter {
     }
 
     pub async fn connection(&self, path: &str) -> Result<Socket> {
-        let mut url = self.base.join(path)?;
-        let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
-        url.set_scheme(scheme)
-            .map_err(|()| anyhow::anyhow!("Invalid WebSocket scheme"))?;
-        let result = async {
-            let mut request = url.as_str().into_client_request()?;
-            if let Some(token) = &self.token {
-                request.headers_mut().insert(
-                    PROXY_HEADER
-                        .to_ascii_lowercase()
-                        .parse::<reqwest::header::HeaderName>()?,
-                    token.parse()?,
-                );
-                request
-                    .headers_mut()
-                    .insert("x-colab-client-agent", "vscode".parse()?);
-            }
-            Ok::<_, anyhow::Error>(connect_async(request).await?.0)
-        };
-        timeout(Duration::from_secs(15), result)
+        let key = generate_key();
+        let response = self
+            .request(Method::GET, path)?
+            .timeout(Duration::from_secs(15))
+            .version(Version::HTTP_11)
+            .header(header::CONNECTION, "Upgrade")
+            .header(header::UPGRADE, "websocket")
+            .header(header::SEC_WEBSOCKET_VERSION, "13")
+            .header(header::SEC_WEBSOCKET_KEY, &key)
+            .send()
             .await
-            .context("Jupyter WebSocket connection timed out")?
-            .context("Connecting to Jupyter WebSocket")
+            .map_err(reqwest::Error::without_url)?
+            .error_for_status()
+            .map_err(reqwest::Error::without_url)?;
+        let accepted = derive_accept_key(key.as_bytes());
+        ensure!(
+            response.status() == StatusCode::SWITCHING_PROTOCOLS
+                && response
+                    .headers()
+                    .get(header::SEC_WEBSOCKET_ACCEPT)
+                    .is_some_and(|header| header.as_bytes() == accepted.as_bytes()),
+            "Invalid Jupyter WebSocket handshake"
+        );
+        let socket = response
+            .upgrade()
+            .await
+            .map_err(reqwest::Error::without_url)?;
+        Ok(WebSocketStream::from_raw_socket(socket, Role::Client, None).await)
+    }
+
+    pub async fn connect_kernel(&self, preferred: &str, session: &str) -> Result<(String, Socket)> {
+        let mut kernel = None;
+        let mut delay = 1;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(100);
+        loop {
+            let attempt = async {
+                if kernel.is_none() {
+                    kernel = Some(self.kernel(preferred).await?);
+                }
+                let id = kernel.as_deref().unwrap();
+                Ok::<_, anyhow::Error>((id.to_owned(), self.ready(id, session).await?))
+            };
+            let error = match tokio::time::timeout_at(deadline, attempt).await {
+                Ok(Ok(connected)) => return Ok(connected),
+                Ok(Err(error)) => error,
+                Err(_) => bail!("Timed out waiting for the Jupyter kernel"),
+            };
+            let status = error
+                .downcast_ref::<reqwest::Error>()
+                .and_then(reqwest::Error::status);
+            if status == Some(StatusCode::NOT_FOUND) {
+                kernel = None;
+            }
+            if status.is_some_and(|status| {
+                !matches!(
+                    status.as_u16(),
+                    404 | 408 | 425 | 429 | 500 | 502 | 503 | 504
+                )
+            }) {
+                return Err(error);
+            }
+            if tokio::time::Instant::now() + Duration::from_secs(delay) >= deadline {
+                return Err(error.context("Timed out waiting for the Jupyter kernel"));
+            }
+            sleep(Duration::from_secs(delay)).await;
+            delay = (delay * 2).min(10);
+        }
     }
 
     pub async fn open_kernel(&self, id: &str, session: &str) -> Result<Socket> {
@@ -339,7 +387,7 @@ pub async fn receive(socket: &mut Socket) -> Result<Value> {
     while let Some(frame) = socket.next().await {
         match frame? {
             Message::Text(text) => {
-                return Ok(serde_json::from_str(text.as_str()).context("Invalid Jupyter frame")?);
+                return serde_json::from_str(text.as_str()).context("Invalid Jupyter frame");
             }
             Message::Binary(data) => return decode_binary(&data),
             Message::Ping(payload) => socket.send(Message::Pong(payload)).await?,

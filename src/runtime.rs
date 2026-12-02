@@ -1,6 +1,7 @@
 use crate::{
     auth::{self, Kind},
-    config::{Context, read_json, write_json},
+    config::{Context, detach, read_json, write_json},
+    execution::lock_file,
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -9,8 +10,11 @@ use futures::stream::{self, StreamExt};
 use reqwest::{Client, Method, RequestBuilder, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{env, fs, path::PathBuf, time::Duration};
-use tokio::sync::Mutex;
+use std::{env, fs, path::PathBuf, process::Command as Process, time::Duration};
+use tokio::{
+    sync::Mutex,
+    time::{Instant, sleep},
+};
 use url::Url;
 use uuid::Uuid;
 
@@ -134,7 +138,7 @@ pub struct Api<'a> {
     ctx: &'a Context,
     web: Url,
     gapi: Url,
-    access: Mutex<Option<String>>,
+    access: Mutex<Option<(String, Instant)>>,
 }
 
 impl<'a> Api<'a> {
@@ -161,12 +165,23 @@ impl<'a> Api<'a> {
 
     pub async fn access_token(&self) -> Result<String> {
         let mut cached = self.access.lock().await;
-        if let Some(token) = &*cached {
+        if let Some((token, refresh_at)) = &*cached
+            && Instant::now() < *refresh_at
+        {
             return Ok(token.clone());
         }
-        let value = Kind::Colab.access_token(self.ctx, &self.http).await?;
-        *cached = Some(value.clone());
-        Ok(value)
+        let value = Kind::Colab.tokens(self.ctx, &self.http).await?;
+        let token = string(&value, "access_token")?.to_owned();
+        let seconds = value["expires_in"]
+            .as_u64()
+            .unwrap_or(3600)
+            .clamp(1, 86_400);
+        let margin = (seconds / 2).min(60);
+        *cached = Some((
+            token.clone(),
+            Instant::now() + Duration::from_secs(seconds - margin),
+        ));
+        Ok(token)
     }
 
     fn web_url(&self, path: &str) -> Result<Url> {
@@ -196,6 +211,11 @@ impl<'a> Api<'a> {
     }
 
     async fn call(&self, request: RequestBuilder, bearer: bool) -> Result<Value> {
+        if self.ctx.verbose
+            && let Some(request) = request.try_clone().and_then(|request| request.build().ok())
+        {
+            eprintln!("[debug] {} {}", request.method(), request.url().path());
+        }
         let request = if bearer {
             request.bearer_auth(self.access_token().await?)
         } else {
@@ -306,12 +326,21 @@ impl<'a> Api<'a> {
 
     pub async fn ready_server(&self, mut server: Server) -> Result<Server> {
         if server.token_expiry <= Utc::now() + chrono::TimeDelta::seconds(60) {
+            if let Some(stored) = list(self.ctx)
+                .into_iter()
+                .find(|item| item.id == server.id && item.token_expiry > server.token_expiry)
+            {
+                return Ok(stored);
+            }
             let (url, token, ttl) = self.refresh(&server.endpoint, 8080).await?;
             server.proxy_url = url;
             server.token = token;
             server.token_expiry = expires(ttl);
             change(self.ctx, |servers| {
-                if let Some(existing) = servers.iter_mut().find(|item| item.id == server.id) {
+                if let Some(existing) = servers
+                    .iter_mut()
+                    .find(|item| item.id == server.id && item.token_expiry < server.token_expiry)
+                {
                     existing.proxy_url.clone_from(&server.proxy_url);
                     existing.token.clone_from(&server.token);
                     existing.token_expiry = server.token_expiry;
@@ -321,6 +350,65 @@ impl<'a> Api<'a> {
         }
         Ok(server)
     }
+}
+
+fn start_lifecycle(ctx: &Context, id: Uuid) -> Result<()> {
+    fs::create_dir_all(&ctx.root)?;
+    detach(&mut Process::new(env::current_exe()?))
+        .arg("runtime-worker")
+        .arg(id.to_string())
+        .spawn()?;
+    Ok(())
+}
+
+pub async fn worker(ctx: &Context, id: Uuid) -> Result<()> {
+    let lease = lock_file(&ctx.root.join(format!("rust-runtime-{id}.lock")))?;
+    if lease.try_lock().is_err() {
+        return Ok(());
+    }
+    let api = Api::new(ctx)?;
+    let mut next_keep_alive = Instant::now();
+    let mut next_refresh_attempt = Instant::now();
+    while let Some(server) = list(ctx).into_iter().find(|server| server.id == id) {
+        if Kind::Colab.refresh_token(ctx).is_err() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        if now >= next_keep_alive {
+            let keep_alive = api.keep_alive(&server.endpoint).await;
+            if let Err(error) = keep_alive {
+                if released(&error) {
+                    return remove(ctx, id);
+                }
+                next_keep_alive = now + Duration::from_secs(30);
+            } else {
+                next_keep_alive = now + Duration::from_secs(300);
+            }
+        }
+        if now >= next_refresh_attempt
+            && server.token_expiry <= Utc::now() + chrono::TimeDelta::seconds(60)
+        {
+            if let Err(error) = api.ready_server(server).await
+                && released(&error)
+            {
+                return remove(ctx, id);
+            }
+            next_refresh_attempt = now + Duration::from_secs(30);
+        }
+        sleep(Duration::from_secs(2)).await;
+    }
+    Ok(())
+}
+
+fn remove(ctx: &Context, id: Uuid) -> Result<()> {
+    change(ctx, |servers| {
+        servers.retain(|server| server.id != id);
+        Ok(())
+    })
+}
+
+pub fn released(error: &anyhow::Error) -> bool {
+    status(error, StatusCode::NOT_FOUND) || status(error, StatusCode::GONE)
 }
 
 pub async fn response(request: RequestBuilder) -> Result<Value> {
@@ -334,10 +422,8 @@ pub async fn response(request: RequestBuilder) -> Result<Value> {
     if body.is_empty() {
         return Ok(Value::Null);
     }
-    Ok(
-        serde_json::from_str(body.strip_prefix(")]}'\n").unwrap_or(&body))
-            .context("Invalid JSON response")?,
-    )
+    serde_json::from_str(body.strip_prefix(")]}'\n").unwrap_or(&body))
+        .context("Invalid JSON response")
 }
 
 pub fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
@@ -547,6 +633,9 @@ pub async fn run(ctx: &Context, command: Command) -> Result<()> {
                 servers.push(server.clone());
                 Ok(())
             })?;
+            if let Err(error) = start_lifecycle(ctx, id) {
+                eprintln!("Could not start runtime keep-alive: {error:#}");
+            }
             let mut output = json!({"command": "runtime.create", "label": server.label, "endpoint": server.endpoint, "kernelName": server.kernel_name});
             if let Some(note) = &server.note {
                 output["note"] = json!(note);
@@ -670,10 +759,10 @@ pub async fn run(ctx: &Context, command: Command) -> Result<()> {
                 None => api.target(&target).await?.endpoint,
             };
             let url = api.web_endpoint("tun/m/unassign/", &endpoint, &[])?;
-            if let Err(error) = api.action(url, false).await {
-                if !status(&error, StatusCode::NOT_FOUND) {
-                    return Err(error);
-                }
+            if let Err(error) = api.action(url, false).await
+                && !status(&error, StatusCode::NOT_FOUND)
+            {
+                return Err(error);
             }
             change(ctx, |servers| {
                 servers.retain(|item| item.endpoint != endpoint);

@@ -223,10 +223,9 @@ pub async fn run(ctx: &Context, raw: &str, command: Command) -> Result<()> {
             if let Some(status) = error
                 .downcast_ref::<reqwest::Error>()
                 .and_then(reqwest::Error::status)
+                && matches!(status.as_u16(), 401 | 403 | 404 | 502 | 503 | 504)
             {
-                if matches!(status.as_u16(), 401 | 403 | 404 | 502 | 503 | 504) {
-                    return Err(unreachable_session(status));
-                }
+                return Err(unreachable_session(status));
             }
             Err(error)
         }

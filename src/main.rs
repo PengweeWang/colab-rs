@@ -24,8 +24,10 @@ use std::process::ExitCode;
     about = "Interact with Google Colab GPU runtimes from the terminal"
 )]
 struct Cli {
+    /// Print command results as JSON
     #[arg(long, global = true)]
     json: bool,
+    /// Print additional diagnostics to stderr
     #[arg(long, global = true)]
     verbose: bool,
     #[command(subcommand)]
@@ -80,13 +82,15 @@ enum Command {
     #[command(hide = true)]
     ExecWorker { server: uuid::Uuid, id: u64 },
     #[command(hide = true)]
+    RuntimeWorker { server: uuid::Uuid },
+    #[command(hide = true)]
     AuthWorker {
         url_file: std::path::PathBuf,
         kind: auth::Kind,
     },
 }
 
-#[tokio::main]
+#[tokio::main(worker_threads = 2)]
 async fn main() -> ExitCode {
     let raw: Vec<_> = std::env::args_os().collect();
     let json = raw
@@ -99,7 +103,13 @@ async fn main() -> ExitCode {
             Ok(cli) => {
                 ctx.json = cli.json;
                 ctx.verbose = cli.verbose;
-                run(ctx, cli.command).await
+                let result = run(ctx, cli.command).await;
+                if cli.verbose
+                    && let Err(error) = &result
+                {
+                    eprintln!("[debug] {error:?}");
+                }
+                result
             }
             Err(error) if !json || !error.use_stderr() => error.exit(),
             Err(error) => Err(error.into()),
@@ -120,10 +130,10 @@ async fn main() -> ExitCode {
 }
 
 async fn run(ctx: Context, command: Command) -> Result<()> {
-    if let Ok(raw) = std::env::var("COLAB_KAGGLE_URL") {
-        if !raw.is_empty() {
-            return kaggle::run(&ctx, &raw, command).await;
-        }
+    if let Ok(raw) = std::env::var("COLAB_KAGGLE_URL")
+        && !raw.is_empty()
+    {
+        return kaggle::run(&ctx, &raw, command).await;
     }
     match command {
         Command::Auth { command } => auth::run(&ctx, auth::Kind::Colab, command).await,
@@ -143,6 +153,7 @@ async fn run(ctx: Context, command: Command) -> Result<()> {
         Command::Drive { command } => drive::run(&ctx, command).await,
         Command::DriveMount(options) => mount::run(&ctx, options).await,
         Command::ExecWorker { server, id } => execution::worker(&ctx, server, id).await,
+        Command::RuntimeWorker { server } => runtime::worker(&ctx, server).await,
         Command::AuthWorker { url_file, kind } => auth::worker(&ctx, kind, &url_file).await,
     }
 }

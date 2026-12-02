@@ -336,9 +336,8 @@ async fn serve(
                         }
                         if Instant::now() >= next_keepalive {
                             next_keepalive = Instant::now() + Duration::from_secs(300);
-                            if let Ok(Err(error)) = timeout(Duration::from_secs(8), api.keep_alive(&state.endpoint)).await {
-                                if runtime::status(&error, reqwest::StatusCode::NOT_FOUND) || runtime::status(&error, reqwest::StatusCode::GONE) { return Ok(()); }
-                            }
+                            if let Ok(Err(error)) = timeout(Duration::from_secs(8), api.keep_alive(&state.endpoint)).await
+                                && (runtime::status(&error, reqwest::StatusCode::NOT_FOUND) || runtime::status(&error, reqwest::StatusCode::GONE)) { return Ok(()); }
                         }
                     }
                 }

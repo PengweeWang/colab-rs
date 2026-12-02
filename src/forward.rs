@@ -237,10 +237,10 @@ fn records(root: &std::path::Path) -> Result<Vec<Record>> {
     let mut result = Vec::new();
     for entry in fs::read_dir(root).into_iter().flatten().flatten() {
         let path = entry.path();
-        if let Some(record) = read_json::<Record>(&path.join("record.json")) {
-            if background::running(&path.join("lease"))? {
-                result.push(record);
-            }
+        if let Some(record) = read_json::<Record>(&path.join("record.json"))
+            && background::running(&path.join("lease"))?
+        {
+            result.push(record);
         }
     }
     result.sort_by_key(|record| record.id);
@@ -299,10 +299,10 @@ pub async fn worker(ctx: &Context, server_id: Uuid, id: u64) -> Result<()> {
             }
         }
     }.await;
-    if let Err(error) = &result {
-        if !ready.exists() {
-            write_json(&ready, &json!({"error":format!("{error:#}")}))?;
-        }
+    if let Err(error) = &result
+        && !ready.exists()
+    {
+        write_json(&ready, &json!({"error":format!("{error:#}")}))?;
     }
     result
 }
@@ -450,10 +450,10 @@ fn strip_hop(headers: &mut HeaderMap) {
 }
 
 fn replace_origin(headers: &mut HeaderMap, base: &Url) {
-    if headers.contains_key(header::ORIGIN) {
-        if let Ok(origin) = base.origin().ascii_serialization().parse() {
-            headers.insert(header::ORIGIN, origin);
-        }
+    if headers.contains_key(header::ORIGIN)
+        && let Ok(origin) = base.origin().ascii_serialization().parse()
+    {
+        headers.insert(header::ORIGIN, origin);
     }
     let referer = headers
         .get(header::REFERER)

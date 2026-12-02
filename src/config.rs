@@ -88,10 +88,11 @@ pub fn valid_name(name: &str) -> bool {
 
 pub fn auth_timeout(raw: Option<&str>) -> Result<u64> {
     let Some(raw) = raw else { return Ok(300) };
-    if !raw.starts_with('0') && raw.bytes().all(|b| b.is_ascii_digit()) {
-        if let Ok(value @ 1..=2_147_483) = raw.parse() {
-            return Ok(value);
-        }
+    if !raw.starts_with('0')
+        && raw.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(value @ 1..=2_147_483) = raw.parse()
+    {
+        return Ok(value);
     }
     bail!(
         "Invalid COLAB_AUTH_TIMEOUT_SECONDS {raw:?}: use a whole number of seconds from 1 to 2147483"
@@ -136,6 +137,23 @@ pub fn detach(command: &mut Command) -> &mut Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::{
+            Foundation::{HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation},
+            System::Console::{
+                GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+            },
+        };
+        // Detached workers use their own NUL handles. Inherited copies of the
+        // caller's pipes would keep the caller's subprocess collector open.
+        for stream in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // GetStdHandle returns a borrowed handle owned by this process.
+            unsafe {
+                let handle = GetStdHandle(stream);
+                if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                    SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+                }
+            }
+        }
         command.creation_flags(0x0000_0008 | 0x0000_0200);
     }
     #[cfg(unix)]

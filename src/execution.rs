@@ -1,5 +1,5 @@
 use crate::{
-    auth,
+    auth, background,
     config::{Context, detach, read_json, write_json},
     jupyter::{self, Completion, Integrity, Jupyter, Socket},
     runtime::{self, Api, Server, Target},
@@ -9,7 +9,6 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Utc};
 use clap::{Args, Subcommand};
 use futures::SinkExt;
-use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -27,10 +26,7 @@ use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
 #[derive(Args)]
-#[command(
-    args_conflicts_with_subcommands = true,
-    subcommand_precedence_over_arg = true
-)]
+#[command(subcommand_precedence_over_arg = true)]
 pub struct Options {
     pub code: Option<String>,
     #[arg(short, long, conflicts_with = "code")]
@@ -199,10 +195,14 @@ impl Store {
     fn output(&self, record: &Record, event: &Value) -> Result<()> {
         let mut data = serde_json::to_vec(event)?;
         data.push(b'\n');
-        let mut file = fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(self.log(record.id))?;
+        let mut options = fs::OpenOptions::new();
+        options.append(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(self.log(record.id))?;
         file.write_all(&data)?;
         file.sync_data()?;
         Ok(())
@@ -263,7 +263,7 @@ pub fn output_dir(
 
 pub async fn run(ctx: &Context, options: Options) -> Result<()> {
     let api = Api::new(ctx)?;
-    let target = match &options.action {
+    let mut target = match &options.action {
         Some(
             Action::Attach { target, .. }
             | Action::List(target)
@@ -271,8 +271,21 @@ pub async fn run(ctx: &Context, options: Options) -> Result<()> {
             | Action::Clear { target, .. },
         ) => target,
         None => &options.target,
-    };
-    let server = api.target(target).await?;
+    }
+    .clone();
+    if options.action.is_some() {
+        ensure!(
+            options.code.is_none()
+                && options.file.is_none()
+                && options.output_dir.is_none()
+                && !options.background,
+            "Code, --file, --output-dir and --background apply to 'colab exec' without a subcommand"
+        );
+        if target.endpoint.is_none() {
+            target.endpoint.clone_from(&options.target.endpoint);
+        }
+    }
+    let server = api.target(&target).await?;
     let store = Store::new(ctx, server.id);
     match options.action {
         None => {
@@ -375,14 +388,15 @@ pub async fn worker(ctx: &Context, server_id: Uuid, id: u64) -> Result<()> {
     if record.status.finished() {
         return Ok(());
     }
-    let path = store.dir.join("kernel.lock");
-    let _kernel = tokio::task::spawn_blocking(move || -> Result<_> {
-        let lock = lock_file(&path)?;
-        lock.lock()?;
-        Ok(lock)
-    })
-    .await??;
     let result = async {
+        wait_for_turn(&store, server_id, id).await?;
+        let path = store.dir.join("kernel.lock");
+        let _kernel = tokio::task::spawn_blocking(move || -> Result<_> {
+            let lock = lock_file(&path)?;
+            lock.lock()?;
+            Ok(lock)
+        })
+        .await??;
         let server = runtime::list(ctx)
             .into_iter()
             .find(|server| server.id == server_id)
@@ -401,7 +415,27 @@ pub async fn worker(ctx: &Context, server_id: Uuid, id: u64) -> Result<()> {
             State::Crashed
         }
     };
-    store.save(&record)
+    store.save(&record)?;
+    let _ = fs::remove_file(store.control(id));
+    Ok(())
+}
+
+async fn wait_for_turn(store: &Store, server: Uuid, id: u64) -> Result<()> {
+    let mut last_attempt = Instant::now() - Duration::from_secs(2);
+    while let Some(previous) = store
+        .records()
+        .into_iter()
+        .find(|job| job.id < id && !job.status.finished())
+    {
+        if last_attempt.elapsed() >= Duration::from_secs(2) {
+            if !background::running(&store.dir.join(format!("{}.lease", previous.id)))? {
+                start(server, previous.id)?;
+            }
+            last_attempt = Instant::now();
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
+    Ok(())
 }
 
 async fn execute_remote(
@@ -414,10 +448,11 @@ async fn execute_remote(
     let mut socket;
     let journal_supported = server.kernel_name == "python3";
     if record.recovery.is_none() {
-        let kernel = jupyter.kernel(&server.kernel_name).await?;
         let session = Uuid::new_v4().to_string();
         let id = Uuid::new_v4().to_string();
-        let connected = jupyter.ready(&kernel, &session).await?;
+        let (kernel, connected) = jupyter
+            .connect_kernel(&server.kernel_name, &session)
+            .await?;
         socket = Some(connected);
         if journal_supported {
             jupyter
@@ -453,7 +488,7 @@ async fn execute_remote(
     let mut service = tokio::time::interval(Duration::from_millis(300));
     let mut next_reconnect = Instant::now();
     let mut next_auth = Instant::now();
-    let mut next_keepalive = Instant::now();
+    let mut next_token_check = Instant::now() + Duration::from_secs(15);
     let mut disconnected_at = Instant::now();
     let mut next_probe = Instant::now() + Duration::from_secs(20);
     let mut last_frame = Instant::now();
@@ -479,14 +514,13 @@ async fn execute_remote(
                             return Err(Integrity("Remote execution journal failed").into());
                         }
                         let gap = journal_seq(&event).is_some_and(|seq| seq > record.recovery.as_ref().unwrap().cursor + 1);
-                        if gap {
-                            if let Err(error) = reconcile(&jupyter, store, record).await {
+                        if gap
+                            && let Err(error) = reconcile(&jupyter, store, record).await {
                                 if error.is::<Integrity>() { return Err(error); }
                                 socket = None;
                                 disconnected_at = Instant::now();
                                 continue;
                             }
-                        }
                         if journal_seq(&event).is_some_and(|seq| seq > record.recovery.as_ref().unwrap().cursor + 1) {
                             socket = None;
                             disconnected_at = Instant::now();
@@ -505,38 +539,41 @@ async fn execute_remote(
                         jupyter = Jupyter::colab(&server)?;
                     }
                     let connection = jupyter.open_kernel(&state.kernel_id, &state.session).await;
-                    if let Err(error) = reconcile(&jupyter, store, record).await {
-                        if error.is::<Integrity>() { return Err(error); }
-                    }
+                    if let Err(error) = reconcile(&jupyter, store, record).await
+                        && error.is::<Integrity>() { return Err(error); }
                     if let Ok(connected) = connection {
                         socket = Some(connected);
                         last_frame = Instant::now();
                     }
                 }
-                if Instant::now() >= next_keepalive {
-                    next_keepalive = Instant::now() + Duration::from_secs(300);
-                    if let Ok(Err(error)) = timeout(Duration::from_secs(10), api.keep_alive(&server.endpoint)).await {
-                        if runtime::status(&error, StatusCode::NOT_FOUND) || runtime::status(&error, StatusCode::GONE) {
-                            bail!("Runtime {} was released", server.endpoint);
+                if Instant::now() >= next_token_check {
+                    next_token_check = Instant::now() + Duration::from_secs(15);
+                    if server.token_expiry <= Utc::now() + chrono::TimeDelta::seconds(60) {
+                        match timeout(Duration::from_secs(10), api.ready_server(server.clone())).await {
+                            Ok(Ok(updated)) => {
+                                if updated.token != server.token || updated.proxy_url != server.proxy_url {
+                                    jupyter = Jupyter::colab(&updated)?;
+                                }
+                                server = updated;
+                            }
+                            Ok(Err(error)) if runtime::released(&error) => bail!("Runtime {} was released", server.endpoint),
+                            _ => (),
                         }
                     }
                 }
-                if !runtime::list(api_context(api)).iter().any(|current| current.id == server.id) {
+                if !runtime::list(api.context()).iter().any(|current| current.id == server.id) {
                     bail!("Runtime {} was removed", server.endpoint);
                 }
                 if Instant::now() >= next_probe {
                     next_probe = Instant::now() + Duration::from_secs(20);
-                    if let Some(connected) = socket.as_mut() {
-                        if last_frame.elapsed() > Duration::from_secs(65) || connected.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    if let Some(connected) = socket.as_mut()
+                        && (last_frame.elapsed() > Duration::from_secs(65) || connected.send(Message::Ping(Vec::new().into())).await.is_err()) {
                             socket = None;
                             disconnected_at = Instant::now();
                         }
-                    }
-                    if record.recovery.as_ref().unwrap().journal && socket.is_some() {
-                        if let Err(error) = reconcile(&jupyter, store, record).await {
-                            if error.is::<Integrity>() { return Err(error); }
-                        }
-                    }
+                    if record.recovery.as_ref().unwrap().journal && socket.is_some()
+                        && let Err(error) = reconcile(&jupyter, store, record).await
+                            && error.is::<Integrity>() { return Err(error); }
                 }
                 if let Some(connected) = socket.as_mut() {
                     if let Err(error) = handle_control(&jupyter, connected, store, record).await {
@@ -549,21 +586,16 @@ async fn execute_remote(
                     }
                     if record.status == State::Auth && Instant::now() >= next_auth {
                         next_auth = Instant::now() + Duration::from_secs(5);
-                        if let Err(error) = handle_auth(api, &server.endpoint, connected, store, record).await {
-                            if error.is::<tokio_tungstenite::tungstenite::Error>() {
+                        if let Err(error) = handle_auth(api, &server.endpoint, connected, store, record).await
+                            && error.is::<tokio_tungstenite::tungstenite::Error>() {
                                 socket = None;
                                 disconnected_at = Instant::now();
                             }
-                        }
                     }
                 }
             }
         }
     }
-}
-
-fn api_context<'a>(api: &Api<'a>) -> &'a Context {
-    api.context()
 }
 
 fn repair_log(store: &Store, record: &mut Record) -> Result<()> {
@@ -749,22 +781,21 @@ async fn handle_control(
     if control.interrupt {
         jupyter.interrupt(&state.kernel_id).await?;
     }
-    if let (Some(text), Some(pending)) = (control.stdin, &state.pending) {
-        if pending["header"]["msg_id"].as_str() == control.prompt.as_deref()
-            && record.status == State::Input
-        {
-            let guard = if pending["metadata"]["colab_cli_input_guard"] == true {
-                json!({"colab_cli_input_request": pending["header"]["msg_id"]})
-            } else {
-                json!({})
-            };
-            let guarded = guard.is_object() && !guard.as_object().unwrap().is_empty();
-            reply(socket, state, json!(text), guard).await?;
-            if !guarded {
-                state.pending = None;
-                record.status = State::Running;
-                store.save(record)?;
-            }
+    if let (Some(text), Some(pending)) = (control.stdin, &state.pending)
+        && pending["header"]["msg_id"].as_str() == control.prompt.as_deref()
+        && record.status == State::Input
+    {
+        let guard = if pending["metadata"]["colab_cli_input_guard"] == true {
+            json!({"colab_cli_input_request": pending["header"]["msg_id"]})
+        } else {
+            json!({})
+        };
+        let guarded = guard.is_object() && !guard.as_object().unwrap().is_empty();
+        reply(socket, state, json!(text), guard).await?;
+        if !guarded {
+            state.pending = None;
+            record.status = State::Running;
+            store.save(record)?;
         }
     }
     let _ = fs::remove_file(path);

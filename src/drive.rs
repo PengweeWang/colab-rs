@@ -749,11 +749,11 @@ async fn download(ctx: &Context, drive: &Drive, id: &str, output: Option<&Path>)
     );
     file.sync_all()?;
     drop(file);
-    if let Some(expected) = md5 {
-        if file_md5(&part)? != expected {
-            let _ = fs::remove_file(&part);
-            bail!("Drive download checksum mismatch");
-        }
+    if let Some(expected) = md5
+        && file_md5(&part)? != expected
+    {
+        let _ = fs::remove_file(&part);
+        bail!("Drive download checksum mismatch");
     }
     fs::rename(&part, &output)?;
     ctx.output(json!({"command":"drive.download", "name":name, "localPath":output, "totalBytes":total, "resumedFrom":resumed_from, "md5Verified":md5.is_some()}),
