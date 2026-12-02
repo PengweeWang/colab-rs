@@ -26,6 +26,7 @@ use uuid::Uuid;
 pub enum Kind {
     Colab,
     Drive,
+    #[value(name = "drive-mount")]
     Mount,
 }
 
@@ -66,10 +67,10 @@ struct DriveSession {
     email: Option<String>,
 }
 
-struct Credentials {
-    id: String,
-    secret: String,
-    scopes: &'static [&'static str],
+pub struct Credentials {
+    pub id: String,
+    pub secret: String,
+    pub scopes: &'static [&'static str],
 }
 
 impl Kind {
@@ -96,7 +97,7 @@ impl Kind {
         }
     }
 
-    fn credentials(self) -> Result<Credentials> {
+    pub fn credentials(self) -> Result<Credentials> {
         let (prefix, scopes): (_, &[_]) = match self {
             Self::Colab => (
                 "COLAB",
@@ -194,15 +195,22 @@ impl Kind {
             })
     }
 
-    pub async fn access_token(self, ctx: &Context, client: &Client) -> Result<String> {
+    pub fn email(self, ctx: &Context) -> Option<String> {
+        self.saved(ctx).and_then(|saved| saved.1)
+    }
+
+    pub async fn tokens(self, ctx: &Context, client: &Client) -> Result<Value> {
         let refresh = self.refresh_token(ctx)?;
-        let value = self
-            .exchange(
-                ctx,
-                client,
-                &[("grant_type", "refresh_token"), ("refresh_token", &refresh)],
-            )
-            .await?;
+        self.exchange(
+            ctx,
+            client,
+            &[("grant_type", "refresh_token"), ("refresh_token", &refresh)],
+        )
+        .await
+    }
+
+    pub async fn access_token(self, ctx: &Context, client: &Client) -> Result<String> {
+        let value = self.tokens(ctx, client).await?;
         Ok(required(&value, "access_token")?.to_owned())
     }
 }
@@ -236,13 +244,20 @@ pub async fn run(ctx: &Context, kind: Kind, command: Command) -> Result<()> {
     }
     let saved = kind.saved(ctx);
     let is_colab = matches!(kind, Kind::Colab);
+    let is_mount = matches!(kind, Kind::Mount);
+    let configured = !is_mount || kind.credentials().is_ok();
     let namespace = kind.namespace();
     let (action, key) = match command {
         Command::Login if saved.is_none() || !is_colab => {
             if let Some((_, email, _)) = &saved {
-                if kind.access_token(ctx, &http()?).await.is_ok() && !matches!(kind, Kind::Mount) {
+                if kind.tokens(ctx, &http()?).await.is_ok_and(|tokens| {
+                    !is_mount
+                        || kind
+                            .credentials()
+                            .is_ok_and(|creds| missing_scopes(&creds, &tokens).is_empty())
+                }) {
                     ctx.output(
-                        json!({"command": "drive.login", "authorized": true, "email": email}),
+                        json!({"command": format!("{namespace}.login"), "alreadyLoggedIn": true, "email": email}),
                         || println!("Google Drive is authorized"),
                     );
                     return Ok(());
@@ -282,22 +297,22 @@ pub async fn run(ctx: &Context, kind: Kind, command: Command) -> Result<()> {
                     Err(error) => return Err(error.into()),
                 }
             }
-            (
-                "logout",
-                if is_colab {
-                    "wasLoggedIn"
-                } else {
-                    "wasAuthorized"
-                },
-            )
+            ("logout", "wasLoggedIn")
         }
         Command::List => unreachable!(),
     };
-    let mut result = json!({"command": format!("{namespace}.{action}"), (key): saved.is_some()});
+    let mut result =
+        json!({"command": format!("{namespace}.{action}"), (key): configured && saved.is_some()});
+    if is_mount {
+        result["configured"] = json!(configured);
+    }
+    if !is_colab && configured && (action == "status" || saved.is_some()) {
+        result["email"] = json!(null);
+    }
     if is_colab {
         result["profile"] = json!(ctx.profile_name());
     }
-    if let Some((_, email, name)) = &saved {
+    if configured && let Some((_, email, name)) = &saved {
         if let Some(email) = email {
             result["email"] = json!(email);
         }
@@ -333,6 +348,24 @@ pub async fn run(ctx: &Context, kind: Kind, command: Command) -> Result<()> {
         }
     });
     Ok(())
+}
+
+pub fn missing_scopes(creds: &Credentials, tokens: &Value) -> Vec<&'static str> {
+    let Some(scopes) = tokens["scope"].as_str() else {
+        return Vec::new();
+    };
+    creds
+        .scopes
+        .iter()
+        .copied()
+        .filter(|scope| {
+            !scopes.split_ascii_whitespace().any(|value| {
+                value == *scope
+                    || (*scope == "email"
+                        && value == "https://www.googleapis.com/auth/userinfo.email")
+            })
+        })
+        .collect()
 }
 
 fn list(ctx: &Context) -> Result<()> {

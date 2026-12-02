@@ -997,12 +997,13 @@ pub async fn direct(
     kernel: &str,
     code: &str,
     output: Option<&Path>,
+    private: bool,
     mut report: impl FnMut(&Value) -> Result<()>,
 ) -> Result<()> {
     let session = Uuid::new_v4().to_string();
     let id = Uuid::new_v4().to_string();
     let mut socket = jupyter.ready(kernel, &session).await?;
-    jupyter::send(&mut socket, jupyter::execute(&session, &id, code, false)).await?;
+    jupyter::send(&mut socket, jupyter::execute(&session, &id, code, private)).await?;
     let mut completion = Completion::default();
     let mut input: Option<(Value, oneshot::Receiver<Result<String>>)> = None;
     let mut interrupted = false;

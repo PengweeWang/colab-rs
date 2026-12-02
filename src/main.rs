@@ -1,7 +1,9 @@
 mod auth;
 mod config;
+mod drive;
 mod execution;
 mod jupyter;
+mod mount;
 mod runtime;
 mod transfer;
 
@@ -47,6 +49,13 @@ enum Command {
         #[command(subcommand)]
         command: transfer::Command,
     },
+    /// Manage files on Google Drive
+    Drive {
+        #[command(subcommand)]
+        command: drive::Command,
+    },
+    /// Mount Google Drive on a runtime
+    DriveMount(mount::Options),
     #[command(hide = true)]
     ExecWorker { server: uuid::Uuid, id: u64 },
     #[command(hide = true)]
@@ -96,6 +105,8 @@ async fn run(ctx: Context, command: Command) -> Result<()> {
         Command::Usage => runtime::usage(&ctx).await,
         Command::Exec(options) => execution::run(&ctx, options).await,
         Command::Fs { command } => transfer::run(&ctx, command).await,
+        Command::Drive { command } => drive::run(&ctx, command).await,
+        Command::DriveMount(options) => mount::run(&ctx, options).await,
         Command::ExecWorker { server, id } => execution::worker(&ctx, server, id).await,
         Command::AuthWorker { url_file, kind } => auth::worker(&ctx, kind, &url_file).await,
     }
