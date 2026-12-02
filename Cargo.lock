@@ -271,6 +271,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "md5",
+ "percent-encoding",
  "rcgen",
  "reqwest",
  "rpassword",

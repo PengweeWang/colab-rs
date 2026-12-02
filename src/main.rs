@@ -5,6 +5,7 @@ mod drive;
 mod execution;
 mod forward;
 mod jupyter;
+mod kaggle;
 mod mount;
 mod runtime;
 mod shell;
@@ -119,6 +120,11 @@ async fn main() -> ExitCode {
 }
 
 async fn run(ctx: Context, command: Command) -> Result<()> {
+    if let Ok(raw) = std::env::var("COLAB_KAGGLE_URL") {
+        if !raw.is_empty() {
+            return kaggle::run(&ctx, &raw, command).await;
+        }
+    }
     match command {
         Command::Auth { command } => auth::run(&ctx, auth::Kind::Colab, command).await,
         Command::Runtime { command } => runtime::run(&ctx, command).await,

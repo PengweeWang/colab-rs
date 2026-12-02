@@ -324,8 +324,13 @@ impl<'a> Api<'a> {
 }
 
 pub async fn response(request: RequestBuilder) -> Result<Value> {
-    let response = request.send().await?.error_for_status()?;
-    let body = response.text().await?;
+    let response = request
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)?
+        .error_for_status()
+        .map_err(reqwest::Error::without_url)?;
+    let body = response.text().await.map_err(reqwest::Error::without_url)?;
     if body.is_empty() {
         return Ok(Value::Null);
     }
