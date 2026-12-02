@@ -1,5 +1,6 @@
 mod auth;
 mod config;
+mod runtime;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -29,6 +30,13 @@ enum Command {
         #[command(subcommand)]
         command: auth::Command,
     },
+    /// Manage runtimes
+    Runtime {
+        #[command(subcommand)]
+        command: runtime::Command,
+    },
+    /// Show subscription and compute-unit usage
+    Usage,
     #[command(hide = true)]
     AuthWorker {
         url_file: std::path::PathBuf,
@@ -72,6 +80,8 @@ async fn main() -> ExitCode {
 async fn run(ctx: Context, command: Command) -> Result<()> {
     match command {
         Command::Auth { command } => auth::run(&ctx, auth::Kind::Colab, command).await,
+        Command::Runtime { command } => runtime::run(&ctx, command).await,
+        Command::Usage => runtime::usage(&ctx).await,
         Command::AuthWorker { url_file, kind } => auth::worker(&ctx, kind, &url_file).await,
     }
 }
