@@ -3,6 +3,7 @@ mod background;
 mod config;
 mod drive;
 mod execution;
+mod forward;
 mod jupyter;
 mod mount;
 mod runtime;
@@ -48,6 +49,14 @@ enum Command {
     Exec(execution::Options),
     /// Open an interactive runtime terminal
     Shell(shell::Options),
+    /// Forward a runtime HTTP or WebSocket port
+    #[command(visible_alias = "pf")]
+    PortForward {
+        #[command(subcommand)]
+        command: forward::Command,
+    },
+    #[command(hide = true)]
+    ForwardWorker { server: uuid::Uuid, id: u64 },
     #[command(hide = true)]
     ShellWorker {
         server: uuid::Uuid,
@@ -116,6 +125,8 @@ async fn run(ctx: Context, command: Command) -> Result<()> {
         Command::Usage => runtime::usage(&ctx).await,
         Command::Exec(options) => execution::run(&ctx, options).await,
         Command::Shell(options) => shell::run(&ctx, options).await,
+        Command::PortForward { command } => forward::run(&ctx, command).await,
+        Command::ForwardWorker { server, id } => forward::worker(&ctx, server, id).await,
         Command::ShellWorker {
             server,
             id,
