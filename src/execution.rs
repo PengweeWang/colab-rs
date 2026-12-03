@@ -291,7 +291,7 @@ pub async fn run(ctx: &Context, options: Options) -> Result<()> {
                 && options.file.is_none()
                 && options.output_dir.is_none()
                 && !options.background,
-            "Code, --file, --output-dir and --background apply to 'colab exec' without a subcommand"
+            "Code, --file, --output-dir and --background apply to 'colab-rs exec' without a subcommand"
         );
         if target.endpoint.is_none() {
             target.endpoint.clone_from(&options.target.endpoint);

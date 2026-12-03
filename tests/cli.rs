@@ -87,7 +87,7 @@ impl Fixture {
     }
 
     async fn run(&self, args: &[&str]) -> Output {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_colab"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_colab-rs"));
         command
             .args(args)
             .env("COLAB_CONFIG_DIR", &self.root)

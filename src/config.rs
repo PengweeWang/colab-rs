@@ -50,8 +50,8 @@ impl Context {
 
     pub fn login_command(&self) -> String {
         self.profile.as_ref().map_or_else(
-            || "colab auth login".into(),
-            |name| format!("COLAB_PROFILE={name} colab auth login"),
+            || "colab-rs auth login".into(),
+            |name| format!("COLAB_PROFILE={name} colab-rs auth login"),
         )
     }
 

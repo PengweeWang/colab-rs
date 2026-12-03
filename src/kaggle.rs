@@ -444,7 +444,7 @@ mod tests {
             &["pf", "close", "--all"],
         ] {
             let cli =
-                crate::Cli::try_parse_from(std::iter::once("colab").chain(args.iter().copied()))
+                crate::Cli::try_parse_from(std::iter::once("colab-rs").chain(args.iter().copied()))
                     .unwrap();
             assert!(validate(&cli.command).is_err());
         }
@@ -454,7 +454,7 @@ mod tests {
             &["pf", "create", "80"],
         ] {
             let cli =
-                crate::Cli::try_parse_from(std::iter::once("colab").chain(args.iter().copied()))
+                crate::Cli::try_parse_from(std::iter::once("colab-rs").chain(args.iter().copied()))
                     .unwrap();
             assert!(validate(&cli.command).is_ok());
         }

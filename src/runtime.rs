@@ -291,12 +291,12 @@ impl<'a> Api<'a> {
         let servers = list(self.ctx);
         if let Some(endpoint) = &target.endpoint {
             return servers.into_iter().find(|server| &server.endpoint == endpoint)
-                .with_context(|| format!("No local record for endpoint {endpoint}. Run 'colab runtime list' to see active runtimes."));
+                .with_context(|| format!("No local record for endpoint {endpoint}. Run 'colab-rs runtime list' to see active runtimes."));
         }
         let server = servers
             .into_iter()
             .max_by_key(|server| server.date_assigned)
-            .context("No runtime found. Create one first with 'colab runtime create'.")?;
+            .context("No runtime found. Create one first with 'colab-rs runtime create'.")?;
         let assignments = self.assignments().await?;
         if assignments
             .iter()
@@ -314,7 +314,7 @@ impl<'a> Api<'a> {
             .collect::<Vec<_>>();
         if active.is_empty() {
             bail!(
-                "Runtime {} is no longer active (stale local record removed). No active runtimes. Create one with 'colab runtime create'.",
+                "Runtime {} is no longer active (stale local record removed). No active runtimes. Create one with 'colab-rs runtime create'.",
                 server.endpoint
             );
         }

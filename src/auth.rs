@@ -157,7 +157,7 @@ impl Kind {
                 read_json(&self.path(ctx)).context("Drive credentials are unavailable")?;
             ensure!(
                 session.client_id.is_empty() || session.client_id == credentials.id,
-                "OAuth client changed. Run 'colab {} login' again.",
+                "OAuth client changed. Run 'colab-rs {} login' again.",
                 self.namespace()
             );
         }
@@ -189,7 +189,7 @@ impl Kind {
                     ctx.login_command()
                 ),
                 _ => format!(
-                    "Drive not authorized. Run 'colab {} login' first.",
+                    "Drive not authorized. Run 'colab-rs {} login' first.",
                     self.namespace()
                 ),
             })
@@ -335,7 +335,7 @@ pub async fn run(ctx: &Context, kind: Kind, command: Command) -> Result<()> {
                 email.map_or_else(String::new, |email| format!(" ({email})"))
             ),
             ("status", None, false) => println!(
-                "Google Drive is not authorized. Run 'colab {namespace} login' to authorize."
+                "Google Drive is not authorized. Run 'colab-rs {namespace} login' to authorize."
             ),
             ("login", Some((_, Some(email), Some(name))), _) => {
                 println!("Already logged in as {name} ({email}){label}")

@@ -5,7 +5,7 @@ edition = "2024"
 description = "Interact with Google Colab runtimes from the terminal"
 
 [[bin]]
-name = "colab"
+name = "colab-rs"
 path = "src/main.rs"
 
 [dependencies]

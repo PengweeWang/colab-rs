@@ -19,7 +19,7 @@ use std::process::ExitCode;
 
 #[derive(Parser)]
 #[command(
-    name = "colab",
+    name = "colab-rs",
     version,
     about = "Interact with Google Colab GPU runtimes from the terminal"
 )]

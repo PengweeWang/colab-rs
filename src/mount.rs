@@ -49,9 +49,9 @@ pub async fn run(ctx: &Context, options: Options) -> Result<()> {
     let refresh_token = kind.refresh_token(ctx)?;
     let tokens = kind.tokens(ctx, &api.http).await?;
     let token = runtime::string(&tokens, "access_token")?;
-    let email = kind
-        .email(ctx)
-        .context("Drive mount account has no email. Reauthorize with 'colab drive-mount login'.")?;
+    let email = kind.email(ctx).context(
+        "Drive mount account has no email. Reauthorize with 'colab-rs drive-mount login'.",
+    )?;
     let scopes = credentials.scopes.join(" ");
     let script = script(&[
         ("accessToken", token),
@@ -84,7 +84,7 @@ pub async fn run(ctx: &Context, options: Options) -> Result<()> {
     let missing = auth::missing_scopes(&credentials, &tokens);
     if !missing.is_empty() {
         result["warning"] = json!(format!(
-            "Drive mount credentials lack {}. Run 'colab drive-mount login' to re-authorize.",
+            "Drive mount credentials lack {}. Run 'colab-rs drive-mount login' to re-authorize.",
             missing.join(", ")
         ));
     }

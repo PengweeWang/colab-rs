@@ -142,7 +142,7 @@ fn strategy(size: u64, kaggle: bool) -> Result<Strategy> {
     );
     ensure!(
         size <= MAXIMUM,
-        "File size {size} bytes exceeds the 500 MiB limit. Use 'colab drive upload' or 'colab drive download'."
+        "File size {size} bytes exceeds the 500 MiB limit. Use 'colab-rs drive upload' or 'colab-rs drive download'."
     );
     Ok(Strategy::Chunked)
 }
